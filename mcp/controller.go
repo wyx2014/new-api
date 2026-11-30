@@ -94,36 +94,77 @@ func GetMyMCPServers(c *gin.Context) {
 	})
 }
 
-// GetMCPDirectConfig gives authorized desktop Hosts the configuration for direct Juyuan connections.
+// MCPDirectConfig is the direct-connection contract for desktop Hosts. Endpoint carries no
+// credentials: upstream query parameters and headers are delivered separately so the client
+// can keep them in memory and never persist or log them.
+type MCPDirectConfig struct {
+	Name         string            `json:"name"`
+	DisplayName  string            `json:"display_name"`
+	ProtocolType string            `json:"protocol_type"`
+	Endpoint     string            `json:"endpoint"`
+	Query        map[string]string `json:"query"`
+	Headers      map[string]string `json:"headers"`
+	Timeout      int               `json:"timeout"`
+	// Token mirrors query["token"] for the Juyuan servers so desktop builds that predate the
+	// generic contract keep working.
+	Token string `json:"token,omitempty"`
+}
+
+// GetMCPDirectConfig gives authorized desktop Hosts everything needed to connect to any
+// streamableHttp MCP server directly. The caller already passed MCPPermissionCheck, so only
+// servers granted to the current key reach this point.
 func GetMCPDirectConfig(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	value, _ := c.Get("mcp_server")
 	server, ok := value.(*MCPServer)
-	if !ok || server == nil || (server.Name != "juyuan_api" && server.Name != "juyuan") || server.ProtocolType != MCPProtocolStreamableHTTP {
+	if !ok || server == nil || server.ProtocolType != MCPProtocolStreamableHTTP {
 		c.Status(http.StatusNotFound)
 		return
 	}
 	upstream, err := url.Parse(server.BaseURL)
-	if err != nil || upstream.Scheme != "https" || upstream.Host != "api.gildata.com" ||
-		upstream.EscapedPath() != "/mcp-servers/aidata-assistant-srv-api" || upstream.User != nil || upstream.Fragment != "" {
+	if err != nil || upstream.Host == "" || (upstream.Scheme != "http" && upstream.Scheme != "https") ||
+		upstream.User != nil || upstream.Fragment != "" {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	query, err := url.ParseQuery(upstream.RawQuery)
-	tokens := query["token"]
-	if err != nil || len(query) != 1 || len(tokens) != 1 || tokens[0] == "" {
+	values, err := url.ParseQuery(upstream.RawQuery)
+	if err != nil {
 		c.Status(http.StatusNotFound)
 		return
+	}
+	query := make(map[string]string, len(values))
+	for name, list := range values {
+		if name == "" || len(list) != 1 {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		query[name] = list[0]
+	}
+	headers := make(map[string]string)
+	if server.Headers != "" {
+		var stored map[string]string
+		if err := common.UnmarshalJsonStr(server.Headers, &stored); err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		for name, headerValue := range stored {
+			headers[http.CanonicalHeaderKey(name)] = headerValue
+		}
 	}
 	upstream.RawQuery = ""
 	upstream.ForceQuery = false
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data": gin.H{
-			"name": server.Name, "display_name": server.DisplayName, "protocol_type": server.ProtocolType,
-			"endpoint": upstream.String(), "token": tokens[0],
-		},
-	})
+	timeout := server.Timeout
+	if timeout <= 0 {
+		timeout = DefaultMCPTimeout
+	}
+	data := MCPDirectConfig{
+		Name: server.Name, DisplayName: server.DisplayName, ProtocolType: server.ProtocolType,
+		Endpoint: upstream.String(), Query: query, Headers: headers, Timeout: timeout,
+	}
+	if server.Name == "juyuan_api" || server.Name == "juyuan" {
+		data.Token = query["token"]
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
 }
 
 // ==========================================

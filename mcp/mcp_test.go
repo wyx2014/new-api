@@ -505,7 +505,7 @@ func TestSeedPreservesAdministratorToolkits(t *testing.T) {
 	assert.Equal(t, "[]", searchRole.MCPServers)
 }
 
-func TestJuyuanDirectConfigRequiresCurrentRoleAndExpectedTransport(t *testing.T) {
+func TestDirectConfigRequiresCurrentRoleAndStreamableTransport(t *testing.T) {
 	setupTestMCPDB(t)
 	upstream := &MCPServer{
 		Name: "juyuan_api", DisplayName: "Juyuan API", Status: MCPServerStatusEnabled,
@@ -537,14 +537,38 @@ func TestJuyuanDirectConfigRequiresCurrentRoleAndExpectedTransport(t *testing.T)
 	config := request(path)
 	require.Equal(t, http.StatusOK, config.Code)
 	assert.Equal(t, "private, no-store", config.Header().Get("Cache-Control"))
-	assert.JSONEq(t, `{"success":true,"data":{"name":"juyuan_api","display_name":"Juyuan API","protocol_type":"streamableHttp","endpoint":"https://api.gildata.com/mcp-servers/aidata-assistant-srv-api","token":"fixture-upstream-secret"}}`, config.Body.String())
+	assert.JSONEq(t, `{"success":true,"data":{"name":"juyuan_api","display_name":"Juyuan API","protocol_type":"streamableHttp","endpoint":"https://api.gildata.com/mcp-servers/aidata-assistant-srv-api","query":{"token":"fixture-upstream-secret"},"headers":{"Authorization":"Bearer fixture-hidden-header"},"timeout":60,"token":"fixture-upstream-secret"}}`, config.Body.String())
 
-	require.NoError(t, model.DB.Model(upstream).Update("base_url", "https://other.example/mcp?token=fixture-other-secret").Error)
-	invalid := request(path)
-	require.Equal(t, http.StatusNotFound, invalid.Code)
-	assert.NotContains(t, invalid.Body.String(), "fixture-other-secret")
+	// Servers other than Juyuan connect directly too, with their own query and headers.
+	finchina := &MCPServer{
+		Name: "caihui_mcp", DisplayName: "财汇", Status: MCPServerStatusEnabled, Timeout: 30,
+		ProtocolType: MCPProtocolStreamableHTTP, BaseURL: "https://mcp.finchina.com/finchina-data-mcp-server/mcp",
+		Headers: `{"x-api-key":"fixture-finchina-key"}`,
+	}
+	require.NoError(t, finchina.Insert())
+	sseServer := &MCPServer{Name: "legacy_sse", DisplayName: "SSE", Status: MCPServerStatusEnabled, ProtocolType: MCPProtocolSSE, BaseURL: "https://sse.example/mcp"}
+	require.NoError(t, sseServer.Insert())
+	require.NoError(t, role.SetMCPServers([]string{upstream.Name, finchina.Name, sseServer.Name}))
+	require.NoError(t, model.DB.Model(role).Update("mcp_servers", role.MCPServers).Error)
+	other := request("/my-servers/caihui_mcp/direct-config")
+	require.Equal(t, http.StatusOK, other.Code)
+	assert.JSONEq(t, `{"success":true,"data":{"name":"caihui_mcp","display_name":"财汇","protocol_type":"streamableHttp","endpoint":"https://mcp.finchina.com/finchina-data-mcp-server/mcp","query":{},"headers":{"X-Api-Key":"fixture-finchina-key"},"timeout":30}}`, other.Body.String())
+	assert.Equal(t, http.StatusNotFound, request("/my-servers/legacy_sse/direct-config").Code)
+
+	// Unusable upstream shapes are refused without echoing their credentials.
+	for _, baseURL := range []string{
+		"https://user:fixture-userinfo-secret@other.example/mcp",
+		"ftp://other.example/mcp?token=fixture-other-secret",
+		"https://other.example/mcp?token=fixture-one&token=fixture-two",
+	} {
+		require.NoError(t, model.DB.Model(upstream).Update("base_url", baseURL).Error)
+		invalid := request(path)
+		require.Equal(t, http.StatusNotFound, invalid.Code, baseURL)
+		assert.NotContains(t, invalid.Body.String(), "fixture-")
+	}
 	require.NoError(t, model.DB.Model(token).Update("mcp_roles", "[]").Error)
 	assert.Equal(t, http.StatusForbidden, request(path).Code)
+	assert.Equal(t, http.StatusForbidden, request("/my-servers/caihui_mcp/direct-config").Code)
 }
 
 func TestMCPTransparentReverseProxy(t *testing.T) {
